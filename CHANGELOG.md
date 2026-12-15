@@ -20,6 +20,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+* Limit the call input and return data a block records, so a transaction passing large calldata to many internal calls cannot make a block far bigger than its gas suggests. Past 50 MiB of input (25 MiB of return data) in a transaction, later internal calls keep only their 4-byte selector (no return data) and set `Call.InputTruncated` (`Call.ReturnDataTruncated`); a block over 1 GiB encoded has both limits halved until it fits. The limits are fixed, like in the Rust tracer.
 * `OnLog` now accepts a log emitted while no call is active in a transaction (e.g. Polygon's fee transfer log emitted after the root call ends) and attaches it to the root call, instead of panicking. It still panics when there is no root call to attach the log to: in a system call, or in a transaction without calls.
 * `OnStorageChange` now accepts a storage change made while no call is active in a transaction (e.g. Arbitrum's ArbOS writes around the EVM call) and attaches it to the root call, with the same panics as `OnLog` when there is no root call.
 * `OnSystemCallStart` can now be called while a transaction is being traced (e.g. Arbitrum runs a system call within its internal transaction). The transaction is set aside and restored when the system call ends.

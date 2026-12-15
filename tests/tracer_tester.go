@@ -761,6 +761,8 @@ func ParseFirehoseBlocks(t *testing.T, tag string, buffer *bytes.Buffer) []*pbet
 // full entries including wire-level header fields.
 func parseFirehoseOutput(t *testing.T, tag string, buffer *bytes.Buffer) []FirehoseBlockEntry {
 	scanner := bufio.NewScanner(buffer)
+	// Blocks with large call data render to lines far above the default 64 KiB token limit.
+	scanner.Buffer(nil, 512*1024*1024)
 
 	var initSeen bool
 	var entries []FirehoseBlockEntry

@@ -94,7 +94,8 @@ func (t *Tracer) writeBlock(out *blockOutput) {
 func (b *blockLineBuffers) render(out *blockOutput) ([]byte, error) {
 	block := out.block
 
-	size := block.SizeVT()
+	// fitBlock already computed the encoded size, reuse it to size the buffer.
+	size := fitBlock(block, MaxBlockEncodedLen)
 	b.payload = slices.Grow(b.payload[:0], size)[:size]
 	n, err := block.MarshalToSizedBufferVT(b.payload)
 	if err != nil {

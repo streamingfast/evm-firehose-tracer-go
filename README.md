@@ -161,6 +161,15 @@ coordinator.OnTxCommit(isolated2)
 coordinator.OnBlockEnd(nil)
 ```
 
+### Call Data Limits
+
+A transaction that passes large calldata to many internal calls can make a block far bigger than its gas usage suggests. To keep blocks under the Firehose message size limit, the tracer bounds the input and return data it records. The limits are fixed (not configurable) and match the Rust tracer:
+
+- **Per transaction, while tracing**: once the internal calls that started before a call have passed more than 50 MiB of input, that call records only its 4-byte selector and sets `Call.input_truncated`. Once the internal calls that ended before a call have returned more than 25 MiB, that call records no return data and sets `Call.return_data_truncated`. The call that passes a limit is still recorded in full, and the root call is never truncated.
+- **Per block, before encoding**: when a block encodes to more than 1 GiB, both limits are halved and applied again to every transaction and system call, until the block fits.
+
+Blocks under the limits are not affected.
+
 ## Integration Examples
 
 ### go-ethereum
