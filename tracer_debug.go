@@ -25,6 +25,17 @@ var isTraceFullEnabled = tracerLogLevel == "trace_full"
 // These functions check if logging is enabled BEFORE formatting arguments.
 // This ensures zero overhead in production where logging is typically disabled.
 
+// firehoseWarn logs a warning, always printed. Reserved for rare events an operator should know
+// about, never used on a per-call or per-transaction hot path.
+func firehoseWarn(msg string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[Firehose] WARN "+msg+"\n", args...)
+}
+
+// firehoseError logs an error without stopping, always printed. Same restrictions as [firehoseWarn].
+func firehoseError(msg string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[Firehose] ERROR "+msg+"\n", args...)
+}
+
 // firehoseInfo logs info-level messages (block/tx start/end)
 func firehoseInfo(msg string, args ...interface{}) {
 	if isInfoEnabled {

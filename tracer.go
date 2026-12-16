@@ -76,6 +76,15 @@ type Tracer struct {
 	// it ends, see attachStorageSlotPreimages
 	transactionKeccakPreimages []recordedPreimage
 
+	// Input and return data passed to the internal calls of the current transaction or system call
+	// so far, counted in full even once call_data_limit.go truncates what is recorded.
+	transactionCallInputBytes  int
+	transactionReturnDataBytes int
+
+	// Whether the current transaction or system call already logged its first truncation.
+	transactionCallInputTruncationLogged  bool
+	transactionReturnDataTruncationLogged bool
+
 	// Transaction interrupted by a system call started within it, restored when the system call ends
 	interruptedTransaction *interruptedTransactionState
 
@@ -209,6 +218,10 @@ func (t *Tracer) resetTransaction() {
 	t.inSystemCall = false
 	t.transactionTransient = nil
 	t.transactionKeccakPreimages = nil
+	t.transactionCallInputBytes = 0
+	t.transactionReturnDataBytes = 0
+	t.transactionCallInputTruncationLogged = false
+	t.transactionReturnDataTruncationLogged = false
 
 	t.callStack.Reset()
 	t.latestCallEnterSuicided = false
@@ -1407,16 +1420,27 @@ func (t *Tracer) OnCallEnter(depth int, typ byte, from, to [20]byte, input []byt
 		return
 	}
 
+	// Internal calls past the transaction's input limit record only their selector, see
+	// call_data_limit.go. The root call, the one entered while no call is active, is never truncated.
+	recordedInput := input
+	if t.callStack.Peek() != nil {
+		if t.transactionCallInputBytes > MaxCallInputBytesPerTx {
+			recordedInput = t.truncatedCallInput(input)
+		}
+		t.transactionCallInputBytes += len(input)
+	}
+
 	call := &pbeth.Call{
 		// Index, Depth, and ParentIndex are set by callStack.Push()
-		CallType:     t.callTypeToProto(CallType(typ)),
-		Caller:       from[:],
-		Address:      to[:],
-		Value:        bigIntToProtobuf(value), // Use bigIntToProtobuf to handle nil values
-		GasLimit:     gas,
-		GasConsumed:  0,
-		Input:        bytes.Clone(input), // Clone to prevent data races if input is mutated later
-		BeginOrdinal: t.blockOrdinal.Next(),
+		CallType:       t.callTypeToProto(CallType(typ)),
+		Caller:         from[:],
+		Address:        to[:],
+		Value:          bigIntToProtobuf(value), // Use bigIntToProtobuf to handle nil values
+		GasLimit:       gas,
+		GasConsumed:    0,
+		Input:          bytes.Clone(recordedInput), // Clone to prevent data races if input is mutated later
+		InputTruncated: len(recordedInput) < len(input),
+		BeginOrdinal:   t.blockOrdinal.Next(),
 		// ExecutedCode is set in OnOpcode (matches native tracer behavior)
 	}
 
@@ -1460,6 +1484,50 @@ func (t *Tracer) OnCallEnter(depth int, typ byte, from, to [20]byte, input []byt
 	t.callStack.Push(call)
 }
 
+// truncatedCallInput returns the recorded part of an internal call input once the transaction's
+// earlier internal calls have passed more than [MaxCallInputBytesPerTx] of input. Logs the first
+// time per transaction.
+func (t *Tracer) truncatedCallInput(input []byte) []byte {
+	if !t.transactionCallInputTruncationLogged {
+		t.transactionCallInputTruncationLogged = true
+		firehoseWarn("internal calls passed more input than the per-transaction limit, recording only the selector of later call inputs (block=%d transaction=%s limit=%d)",
+			t.currentBlockNumber(), t.currentTransactionHash(), MaxCallInputBytesPerTx)
+	}
+
+	return selectorOf(input)
+}
+
+// truncatedReturnData returns the recorded part of an internal call's return data once the
+// transaction's earlier internal calls have returned more than [MaxReturnDataBytesPerTx]:
+// nothing. Logs the first time per transaction.
+func (t *Tracer) truncatedReturnData(output []byte) []byte {
+	if !t.transactionReturnDataTruncationLogged {
+		t.transactionReturnDataTruncationLogged = true
+		firehoseWarn("internal calls returned more data than the per-transaction limit, leaving out the return data of later calls (block=%d transaction=%s limit=%d)",
+			t.currentBlockNumber(), t.currentTransactionHash(), MaxReturnDataBytesPerTx)
+	}
+
+	return output[:0]
+}
+
+func (t *Tracer) currentBlockNumber() uint64 {
+	if t.block == nil {
+		return 0
+	}
+
+	return t.block.Number
+}
+
+// currentTransactionHash returns the hex hash of the transaction being traced, empty for a
+// system call.
+func (t *Tracer) currentTransactionHash() string {
+	if t.transaction == nil {
+		return ""
+	}
+
+	return hex.EncodeToString(t.transaction.Hash)
+}
+
 // OnCallExit is called when exiting a call
 // depth is the call depth (0 = root call, 1 = first nested call, etc.)
 func (t *Tracer) OnCallExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
@@ -1486,7 +1554,18 @@ func (t *Tracer) OnCallExit(depth int, output []byte, gasUsed uint64, err error,
 
 	// For CREATE calls, don't set return data (matching native tracer line 1437)
 	if call.CallType != pbeth.CallType_CREATE {
-		call.ReturnData = bytes.Clone(output)
+		// Internal calls past the transaction's return data limit record none, see
+		// call_data_limit.go. The root call is never truncated.
+		recordedOutput := output
+		if call.Depth > 0 {
+			if t.transactionReturnDataBytes > MaxReturnDataBytesPerTx {
+				recordedOutput = t.truncatedReturnData(output)
+			}
+			t.transactionReturnDataBytes += len(output)
+		}
+
+		call.ReturnData = bytes.Clone(recordedOutput)
+		call.ReturnDataTruncated = len(recordedOutput) < len(output)
 	}
 
 	// Handle errors (matching native tracer line 1441)
@@ -1783,6 +1862,10 @@ type interruptedTransactionState struct {
 	transactionLogIndex          uint32
 	transactionStateReader       StateReader
 	transactionKeccakPreimages   []recordedPreimage
+	callInputBytes               int
+	returnDataBytes              int
+	callInputTruncationLogged    bool
+	returnDataTruncationLogged   bool
 	callStack                    *CallStack
 	deferredCallState            *DeferredCallState
 	latestCallEnterSuicided      bool
@@ -1797,6 +1880,10 @@ func (t *Tracer) interruptTransaction() {
 		transactionLogIndex:          t.transactionLogIndex,
 		transactionStateReader:       t.transactionStateReader,
 		transactionKeccakPreimages:   t.transactionKeccakPreimages,
+		callInputBytes:               t.transactionCallInputBytes,
+		returnDataBytes:              t.transactionReturnDataBytes,
+		callInputTruncationLogged:    t.transactionCallInputTruncationLogged,
+		returnDataTruncationLogged:   t.transactionReturnDataTruncationLogged,
 		callStack:                    t.callStack,
 		deferredCallState:            t.deferredCallState,
 		latestCallEnterSuicided:      t.latestCallEnterSuicided,
@@ -1818,6 +1905,10 @@ func (t *Tracer) resumeTransaction() {
 	t.transactionLogIndex = s.transactionLogIndex
 	t.transactionStateReader = s.transactionStateReader
 	t.transactionKeccakPreimages = s.transactionKeccakPreimages
+	t.transactionCallInputBytes = s.callInputBytes
+	t.transactionReturnDataBytes = s.returnDataBytes
+	t.transactionCallInputTruncationLogged = s.callInputTruncationLogged
+	t.transactionReturnDataTruncationLogged = s.returnDataTruncationLogged
 	t.callStack = s.callStack
 	t.deferredCallState = s.deferredCallState
 	t.latestCallEnterSuicided = s.latestCallEnterSuicided
