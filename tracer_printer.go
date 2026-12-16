@@ -2,6 +2,7 @@ package firehose
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -68,6 +69,10 @@ func (t *Tracer) flushToFirehose(data []byte) {
 type blockLineBuffers struct {
 	payload []byte
 	line    []byte
+
+	// maxEncodedLen is the encoded block size past which call data is truncated, zero means
+	// [MaxBlockEncodedLen]. Only tests set it.
+	maxEncodedLen int
 }
 
 // writeBlock serializes and writes a block to the output stream, panicking on failure.
@@ -95,7 +100,7 @@ func (b *blockLineBuffers) render(out *blockOutput) ([]byte, error) {
 	block := out.block
 
 	// fitBlock already computed the encoded size, reuse it to size the buffer.
-	size := fitBlock(block, MaxBlockEncodedLen)
+	size := fitBlock(block, cmp.Or(b.maxEncodedLen, MaxBlockEncodedLen))
 	b.payload = slices.Grow(b.payload[:0], size)[:size]
 	n, err := block.MarshalToSizedBufferVT(b.payload)
 	if err != nil {

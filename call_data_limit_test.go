@@ -2,7 +2,9 @@ package firehose
 
 import (
 	"bytes"
+	"encoding/base64"
 	"slices"
+	"strings"
 	"testing"
 
 	pbeth "github.com/streamingfast/firehose-ethereum/types/pb/sf/ethereum/type/v2"
@@ -163,18 +165,33 @@ func TestFitBlock_StopsWhenNothingIsLeftToTruncate(t *testing.T) {
 	}
 }
 
-func TestWriteBlock_FitsBlockBeforeEncoding(t *testing.T) {
-	var buffer bytes.Buffer
-	tracer := NewTracer(&Config{OutputWriter: &buffer})
+func TestRender_FitsBlockBeforeEncoding(t *testing.T) {
+	block := newLimitTestBlock(4, slices.Repeat([][2]int{{1024, 1024}}, 8))
+	maxLen := block.SizeVT() / 2
+	buffers := &blockLineBuffers{maxEncodedLen: maxLen}
 
-	block := newTracedTestBlock(3)
-	size := block.SizeVT()
+	line, err := buffers.render(&blockOutput{block: block, libNum: 0})
+	require.NoError(t, err)
 
-	tracer.writeBlock(&blockOutput{block: block, libNum: block.Number - 10})
+	parts := strings.Split(strings.TrimSuffix(string(line), "\n"), " ")
+	payload, err := base64.StdEncoding.DecodeString(parts[len(parts)-1])
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(payload), maxLen)
 
-	// Under MaxBlockEncodedLen: the block is encoded as is.
-	assert.Equal(t, size, block.SizeVT())
-	assert.NotEmpty(t, buffer.Bytes())
+	decoded := &pbeth.Block{}
+	require.NoError(t, proto.Unmarshal(payload, decoded))
+	assert.True(t, proto.Equal(block, decoded), "the encoded block is the truncated one")
+	assert.True(t, block.TransactionTraces[0].Calls[len(block.TransactionTraces[0].Calls)-1].InputTruncated)
+}
+
+func TestRender_BlockUnderTheLimitIsUntouched(t *testing.T) {
+	block := newLimitTestBlock(2, slices.Repeat([][2]int{{1024, 1024}}, 4))
+	original := proto.Clone(block).(*pbeth.Block)
+
+	_, err := (&blockLineBuffers{}).render(&blockOutput{block: block})
+	require.NoError(t, err)
+
+	assert.True(t, proto.Equal(original, block))
 }
 
 // siblingCalls returns a transaction's calls, root first, with the given internal call input and
@@ -211,7 +228,7 @@ func shapes(calls []*pbeth.Call) []callShape {
 }
 
 func newLimitTestBlock(trxCount int, sizes [][2]int) *pbeth.Block {
-	block := &pbeth.Block{Number: 1}
+	block := newTracedTestBlock(0)
 	for range trxCount {
 		block.TransactionTraces = append(block.TransactionTraces, &pbeth.TransactionTrace{Calls: siblingCalls(sizes)})
 	}

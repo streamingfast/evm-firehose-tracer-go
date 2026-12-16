@@ -1,6 +1,7 @@
 package firehose
 
 import (
+	"bytes"
 	"cmp"
 	"slices"
 
@@ -146,7 +147,8 @@ func truncateCalls(calls []*pbeth.Call, inputLimit, returnDataLimit int, order [
 		}
 
 		if total > inputLimit && len(call.Input) > selectorLen {
-			call.Input = call.Input[:selectorLen]
+			// Clone so the large backing array can be freed.
+			call.Input = bytes.Clone(call.Input[:selectorLen])
 			call.InputTruncated = true
 		}
 		total += len(call.Input)
