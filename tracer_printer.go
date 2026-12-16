@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/emmansun/base64"
+	pbbstream "github.com/streamingfast/bstream/pb/sf/bstream/v1"
 	pbeth "github.com/streamingfast/firehose-ethereum/types/pb/sf/ethereum/type/v2"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // blockOutput carries a block together with the precomputed context needed to
@@ -28,6 +33,15 @@ type blockOutput struct {
 	// iteration (so partial indices 1..9 emit as 1..9 and the final 10th partial
 	// emits as 1010), matching the Optimism Geth firehose tracer behavior.
 	printedFlashBlockIndex uint64
+
+	// partialIndex and lastPartial are the protocol 4.0 equivalent of printedFlashBlockIndex:
+	// the flash block index (0 for non-flash blocks) and whether this is the final iteration.
+	partialIndex uint64
+	lastPartial  bool
+
+	// startedAt is when the execution of the block started (OnBlockStart), zero when unknown.
+	// Only used by protocol 4.0.
+	startedAt time.Time
 }
 
 // GetTestingOutputBuffer returns the output buffer from the tracer's config if it is a bytes.Buffer, otherwise returns nil
@@ -67,12 +81,18 @@ func (t *Tracer) flushToFirehose(data []byte) {
 // block routinely marshals to several megabytes, so the buffers are kept and reused from
 // one block to the next instead of being reallocated and garbage collected every time.
 type blockLineBuffers struct {
+	protocol string
+
 	payload []byte
 	line    []byte
 
 	// maxEncodedLen is the encoded block size past which call data is truncated, zero means
 	// [MaxBlockEncodedLen]. Only tests set it.
 	maxEncodedLen int
+
+	// Protocol 4.0 only: the serialized envelope prefix and suffix, built on the side.
+	envelopePrefix []byte
+	envelopeSuffix []byte
 }
 
 // writeBlock serializes and writes a block to the output stream, panicking on failure.
@@ -97,6 +117,10 @@ func (t *Tracer) writeBlock(out *blockOutput) {
 // flash_block_idx is 0 for non-flash blocks; for flash blocks it is the current
 // flash block index plus 1000 when this is the final iteration for the block.
 func (b *blockLineBuffers) render(out *blockOutput) ([]byte, error) {
+	if b.protocol == Protocol4_0 {
+		return b.render4(out)
+	}
+
 	block := out.block
 
 	// fitBlock already computed the encoded size, reuse it to size the buffer.
@@ -181,4 +205,187 @@ func computePrintedFlashBlockIndex(flashBlockIndex *uint64, isFinal bool) uint64
 		idx += 1000
 	}
 	return idx
+}
+
+// blockTypeURL is the type URL of the chain block carried in the payload of the envelope.
+const blockTypeURL = "type.googleapis.com/sf.ethereum.type.v2.Block"
+
+// protocolInitLine renders the "FIRE INIT 4.0" line, the declaration being all defaults (inline
+// transport, BASE64 encoding, no compression) with the node info when both parts are known.
+func protocolInitLine(nodeName, nodeVersion string) ([]byte, error) {
+	init := &pbbstream.ProtocolInit{}
+	if nodeName != "" && nodeVersion != "" {
+		init.Info = &pbbstream.Info{Node: &pbbstream.NodeInfo{Name: nodeName, Version: nodeVersion}}
+	}
+
+	if err := init.Validate(); err != nil {
+		return nil, err
+	}
+
+	encoded, err := protojson.Marshal(init)
+	if err != nil {
+		return nil, fmt.Errorf("marshal protocol init: %w", err)
+	}
+
+	// protojson output is deliberately unstable (random spaces), compact it to a single stable line.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, encoded); err != nil {
+		return nil, fmt.Errorf("compact protocol init: %w", err)
+	}
+
+	line := append([]byte("FIRE INIT "+Protocol4_0+" "), compact.Bytes()...)
+	return append(line, '\n'), nil
+}
+
+// render4 serializes the block into a protocol 4.0 FIRE BLOCK line:
+//
+//	FIRE BLOCK <envelope_len> <base64(envelope)>
+//
+// The envelope is a pbbstream.Block written in ascending field order. The chain block is
+// marshaled once, straight into its final place in the buffer between the envelope prefix
+// (fields 1-11 up to the payload bytes) and suffix (fields 12, 13 and the trailer 30), so the
+// envelope costs no block-sized copy before the single base64 pass. The returned slice aliases
+// the receiver's buffers and is only valid until the next call to render.
+func (b *blockLineBuffers) render4(out *blockOutput) ([]byte, error) {
+	emittedAt := time.Now()
+	block := out.block
+
+	// fitBlock truncates oversized call data and returns the encoded size.
+	size := fitBlock(block, cmp.Or(b.maxEncodedLen, MaxBlockEncodedLen))
+
+	parentNum := uint64(0)
+	if block.Number > 0 {
+		parentNum = block.Number - 1
+	}
+
+	// Any { type_url = 1, value = 2 }, with value being the chain block.
+	anyLen := protowire.SizeTag(1) + protowire.SizeBytes(len(blockTypeURL)) + protowire.SizeTag(2) + protowire.SizeVarint(uint64(size)) + size
+
+	prefix := b.envelopePrefix[:0]
+	prefix = protowire.AppendTag(prefix, 1, protowire.VarintType)
+	prefix = protowire.AppendVarint(prefix, block.Number)
+	prefix = protowire.AppendTag(prefix, 2, protowire.BytesType)
+	prefix = protowire.AppendVarint(prefix, uint64(hex.EncodedLen(len(block.Hash))))
+	prefix = hex.AppendEncode(prefix, block.Hash)
+	if parentHash := block.Header.GetParentHash(); len(parentHash) > 0 {
+		prefix = protowire.AppendTag(prefix, 3, protowire.BytesType)
+		prefix = protowire.AppendVarint(prefix, uint64(hex.EncodedLen(len(parentHash))))
+		prefix = hex.AppendEncode(prefix, parentHash)
+	}
+	prefix = protowire.AppendTag(prefix, 4, protowire.BytesType)
+	prefix = protowire.AppendVarint(prefix, uint64(sizeTimestamp(block.MustTime())))
+	prefix = appendTimestamp(prefix, block.MustTime())
+	prefix = appendUint64Field(prefix, 5, out.libNum)
+	prefix = appendUint64Field(prefix, 10, parentNum)
+	prefix = protowire.AppendTag(prefix, 11, protowire.BytesType)
+	prefix = protowire.AppendVarint(prefix, uint64(anyLen))
+	prefix = protowire.AppendTag(prefix, 1, protowire.BytesType)
+	prefix = protowire.AppendString(prefix, blockTypeURL)
+	prefix = protowire.AppendTag(prefix, 2, protowire.BytesType)
+	prefix = protowire.AppendVarint(prefix, uint64(size))
+	b.envelopePrefix = prefix
+
+	suffix := b.envelopeSuffix[:0]
+	suffix = appendUint64Field(suffix, 12, out.partialIndex)
+	if out.lastPartial {
+		suffix = protowire.AppendTag(suffix, 13, protowire.VarintType)
+		suffix = protowire.AppendVarint(suffix, 1)
+	}
+	suffix = appendTrailer(suffix, out.startedAt, emittedAt)
+	b.envelopeSuffix = suffix
+
+	envelopeLen := len(prefix) + size + len(suffix)
+	b.payload = slices.Grow(b.payload[:0], envelopeLen)[:envelopeLen]
+	copy(b.payload, prefix)
+
+	blockStart := len(prefix)
+	if _, err := block.MarshalToSizedBufferVT(b.payload[blockStart : blockStart+size]); err != nil {
+		return nil, fmt.Errorf("failed to marshal block: %w", err)
+	}
+	copy(b.payload[blockStart+size:], suffix)
+
+	line := slices.Grow(b.line[:0], len("FIRE BLOCK ")+20+1+base64.StdEncoding.EncodedLen(envelopeLen)+1)
+	line = append(line, "FIRE BLOCK "...)
+	line = strconv.AppendUint(line, uint64(envelopeLen), 10)
+	// **Important** The space separating the header from the payload is mandatory.
+	line = append(line, ' ')
+	line = base64.StdEncoding.AppendEncode(line, b.payload)
+	line = append(line, '\n')
+
+	b.line = line
+	return line, nil
+}
+
+// appendUint64Field appends a varint field, skipped when the value is the default zero.
+func appendUint64Field(b []byte, number protowire.Number, value uint64) []byte {
+	if value == 0 {
+		return b
+	}
+
+	b = protowire.AppendTag(b, number, protowire.VarintType)
+	return protowire.AppendVarint(b, value)
+}
+
+// sizeTimestamp is the serialized size of a google.protobuf.Timestamp.
+func sizeTimestamp(t time.Time) int {
+	size := 0
+	if seconds := t.Unix(); seconds != 0 {
+		size += protowire.SizeTag(1) + protowire.SizeVarint(uint64(seconds))
+	}
+	if nanos := t.Nanosecond(); nanos != 0 {
+		size += protowire.SizeTag(2) + protowire.SizeVarint(uint64(nanos))
+	}
+	return size
+}
+
+// appendTimestamp appends the content of a google.protobuf.Timestamp (no tag or length).
+func appendTimestamp(b []byte, t time.Time) []byte {
+	if seconds := t.Unix(); seconds != 0 {
+		b = protowire.AppendTag(b, 1, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(seconds))
+	}
+	if nanos := t.Nanosecond(); nanos != 0 {
+		b = protowire.AppendTag(b, 2, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(nanos))
+	}
+	return b
+}
+
+// appendTrailer appends Block.trailer (field 30) holding the tracer timings, nothing when
+// neither is known. A zero time is left out.
+func appendTrailer(b []byte, startedAt, emittedAt time.Time) []byte {
+	timingsLen := 0
+	for _, at := range []time.Time{startedAt, emittedAt} {
+		if !at.IsZero() {
+			n := sizeTimestamp(at)
+			timingsLen += protowire.SizeTag(1) + protowire.SizeVarint(uint64(n)) + n
+		}
+	}
+	if timingsLen == 0 {
+		return b
+	}
+
+	// BlockTrailer { timings = 1 } and BlockTimings { started_at = 1, emitted_at = 2 }
+	trailerLen := protowire.SizeTag(1) + protowire.SizeVarint(uint64(timingsLen)) + timingsLen
+
+	b = protowire.AppendTag(b, 30, protowire.BytesType)
+	b = protowire.AppendVarint(b, uint64(trailerLen))
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendVarint(b, uint64(timingsLen))
+	for i, at := range []time.Time{startedAt, emittedAt} {
+		if !at.IsZero() {
+			b = protowire.AppendTag(b, protowire.Number(i+1), protowire.BytesType)
+			b = protowire.AppendVarint(b, uint64(sizeTimestamp(at)))
+			b = appendTimestamp(b, at)
+		}
+	}
+	return b
+}
+
+// partialIndexOf returns the flash block index, 0 for a block that is not a flash block.
+func partialIndexOf(flashBlockIndex *uint64) uint64 {
+	if flashBlockIndex == nil {
+		return 0
+	}
+	return *flashBlockIndex
 }

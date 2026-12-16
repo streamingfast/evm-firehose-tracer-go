@@ -122,6 +122,11 @@ type Config struct {
 	// Chain configuration (fork activation rules)
 	ChainConfig *ChainConfig
 
+	// Protocol is the Firehose protocol version of the output: Protocol3_1 (the default when
+	// empty) or Protocol4_0, which writes the bstream block envelope directly. NewTracer panics
+	// on any other value.
+	Protocol string
+
 	// Feature flags
 	IgnoreGenesisBlock       bool
 	EnableConcurrentFlushing bool
@@ -150,11 +155,20 @@ type Config struct {
 // Keys are prefixed with "config_" and values are human-readable strings.
 func (c *Config) LogKeyValues() []any {
 	return []any{
+		"config_protocol", c.protocolOrDefault(),
 		"config_ignore_genesis_block", fmt.Sprintf("%t", c.IgnoreGenesisBlock),
 		"config_enable_concurrent_flushing", fmt.Sprintf("%t", c.EnableConcurrentFlushing),
 		"config_concurrent_buffer_size", fmt.Sprintf("%d", c.ConcurrentBufferSize),
 		"config_drop_transactions_without_receipt", fmt.Sprintf("%t", c.DropTransactionsWithoutReceipt),
 	}
+}
+
+// protocolOrDefault returns the configured protocol version, Protocol3_1 when unset.
+func (c *Config) protocolOrDefault() string {
+	if c.Protocol == "" {
+		return Protocol3_1
+	}
+	return c.Protocol
 }
 
 // Helper function to check if a timestamp-based fork is active
