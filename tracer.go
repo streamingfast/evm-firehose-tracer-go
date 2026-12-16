@@ -72,6 +72,7 @@ type Tracer struct {
 	blockReorderOrdinalOnce     sync.Once
 	blockIsGenesis              bool
 	blockStartedAt              time.Time // Wall clock of OnBlockStart, protocol 4.0 timings
+	blockFirstSeenAt            time.Time // BlockEvent.FirstSeenAt, protocol 4.0 timings
 
 	// Transaction state
 	transaction            *pbeth.TransactionTrace
@@ -215,6 +216,7 @@ func (t *Tracer) resetBlock() {
 	t.blockReorderOrdinalOnce = sync.Once{}
 	t.blockIsGenesis = false
 	t.blockStartedAt = time.Time{}
+	t.blockFirstSeenAt = time.Time{}
 	t.interruptedTransaction = nil
 	// Set to nil to signal "not currently in a flash block" for the next block.
 	// The pointer itself may have been non-nil during the block just ended;
@@ -404,6 +406,7 @@ func (t *Tracer) OnBlockStart(event BlockEvent) {
 	firehoseInfo("block start (number=%d hash=%x flash_block=%t has_snapshot=%t)", block.Number, block.Hash, t.IsFlashBlock(), t.snapshotForNextFlashBlock != nil)
 
 	t.blockStartedAt = time.Now()
+	t.blockFirstSeenAt = event.FirstSeenAt
 
 	// Create protobuf block
 	t.block = &pbeth.Block{
@@ -522,6 +525,7 @@ func (t *Tracer) OnBlockEnd(err error) {
 			partialIndex:           partialIndexOf(t.flashBlockIndex),
 			lastPartial:            t.flashBlockIndex != nil && t.flashBlockIsFinal,
 			startedAt:              t.blockStartedAt,
+			firstSeenAt:            t.blockFirstSeenAt,
 		}
 
 		// Flush block to firehose

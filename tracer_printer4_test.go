@@ -88,6 +88,7 @@ func TestRender4EnvelopeGolden(t *testing.T) {
 		assert.Equal(t, startedAt.UnixNano(), timings.StartedAt.AsTime().UnixNano())
 		emitted := timings.EmittedAt.AsTime()
 		assert.False(t, emitted.Before(before.Truncate(time.Nanosecond)) || emitted.After(after), "emitted_at within render")
+		assert.Equal(t, startedAt.UnixNano(), timings.FirstSeenAt.AsTime().UnixNano(), "first_seen_at falls back to started_at")
 		assert.Zero(t, timings.ReceivedAt, "received_at never on the tracer wire")
 
 		got.Trailer = nil
@@ -99,6 +100,25 @@ func TestRender4EnvelopeGolden(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, envelope, remarshaled, "envelope is in canonical field order")
 	}
+}
+
+func TestRender4FirstSeenAt(t *testing.T) {
+	var buffer bytes.Buffer
+	tracer := NewTracer(&Config{OutputWriter: &buffer, Protocol: Protocol4_0})
+	block := newTracedTestBlock(1)
+
+	startedAt := time.Unix(1700000010, 5)
+	firstSeenAt := time.Unix(1700000009, 123456789)
+	tracer.writeBlock(&blockOutput{block: block, startedAt: startedAt, firstSeenAt: firstSeenAt})
+
+	envelope, got := decodeBlockLine4(t, buffer.String())
+	timings := got.Trailer.Timings
+	assert.Equal(t, firstSeenAt.UnixNano(), timings.FirstSeenAt.AsTime().UnixNano())
+	assert.Equal(t, startedAt.UnixNano(), timings.StartedAt.AsTime().UnixNano())
+
+	remarshaled, err := proto.MarshalOptions{Deterministic: true}.Marshal(got)
+	require.NoError(t, err)
+	assert.Equal(t, envelope, remarshaled, "canonical field order")
 }
 
 func TestRender4Partials(t *testing.T) {
@@ -142,6 +162,7 @@ func TestRender4NoStartedAtAndGenesis(t *testing.T) {
 	assert.Zero(t, got.ParentNum)
 	assert.Empty(t, got.ParentId)
 	assert.Nil(t, got.Trailer.Timings.StartedAt)
+	assert.Nil(t, got.Trailer.Timings.FirstSeenAt)
 	assert.NotNil(t, got.Trailer.Timings.EmittedAt)
 }
 

@@ -42,6 +42,10 @@ type blockOutput struct {
 	// startedAt is when the execution of the block started (OnBlockStart), zero when unknown.
 	// Only used by protocol 4.0.
 	startedAt time.Time
+
+	// firstSeenAt is when the node first had the block, zero when unknown in which case
+	// startedAt is used. Only used by protocol 4.0.
+	firstSeenAt time.Time
 }
 
 // GetTestingOutputBuffer returns the output buffer from the tracer's config if it is a bytes.Buffer, otherwise returns nil
@@ -291,7 +295,7 @@ func (b *blockLineBuffers) render4(out *blockOutput) ([]byte, error) {
 		suffix = protowire.AppendTag(suffix, 13, protowire.VarintType)
 		suffix = protowire.AppendVarint(suffix, 1)
 	}
-	suffix = appendTrailer(suffix, out.startedAt, emittedAt)
+	suffix = appendTrailer(suffix, out.startedAt, emittedAt, cmp.Or(out.firstSeenAt, out.startedAt))
 	b.envelopeSuffix = suffix
 
 	envelopeLen := len(prefix) + size + len(suffix)
@@ -351,32 +355,38 @@ func appendTimestamp(b []byte, t time.Time) []byte {
 	return b
 }
 
-// appendTrailer appends Block.trailer (field 30) holding the tracer timings, nothing when
-// neither is known. A zero time is left out.
-func appendTrailer(b []byte, startedAt, emittedAt time.Time) []byte {
+// appendTrailer appends Block.trailer (field 30) holding the tracer timings in ascending field
+// order (started_at 1, emitted_at 2, first_seen_at 4), nothing when none is known. A zero time
+// is left out.
+func appendTrailer(b []byte, startedAt, emittedAt, firstSeenAt time.Time) []byte {
+	timings := [...]struct {
+		number protowire.Number
+		at     time.Time
+	}{{1, startedAt}, {2, emittedAt}, {4, firstSeenAt}}
+
 	timingsLen := 0
-	for _, at := range []time.Time{startedAt, emittedAt} {
-		if !at.IsZero() {
-			n := sizeTimestamp(at)
-			timingsLen += protowire.SizeTag(1) + protowire.SizeVarint(uint64(n)) + n
+	for _, timing := range timings {
+		if !timing.at.IsZero() {
+			n := sizeTimestamp(timing.at)
+			timingsLen += protowire.SizeTag(timing.number) + protowire.SizeVarint(uint64(n)) + n
 		}
 	}
 	if timingsLen == 0 {
 		return b
 	}
 
-	// BlockTrailer { timings = 1 } and BlockTimings { started_at = 1, emitted_at = 2 }
+	// BlockTrailer { timings = 1 }
 	trailerLen := protowire.SizeTag(1) + protowire.SizeVarint(uint64(timingsLen)) + timingsLen
 
 	b = protowire.AppendTag(b, 30, protowire.BytesType)
 	b = protowire.AppendVarint(b, uint64(trailerLen))
 	b = protowire.AppendTag(b, 1, protowire.BytesType)
 	b = protowire.AppendVarint(b, uint64(timingsLen))
-	for i, at := range []time.Time{startedAt, emittedAt} {
-		if !at.IsZero() {
-			b = protowire.AppendTag(b, protowire.Number(i+1), protowire.BytesType)
-			b = protowire.AppendVarint(b, uint64(sizeTimestamp(at)))
-			b = appendTimestamp(b, at)
+	for _, timing := range timings {
+		if !timing.at.IsZero() {
+			b = protowire.AppendTag(b, timing.number, protowire.BytesType)
+			b = protowire.AppendVarint(b, uint64(sizeTimestamp(timing.at)))
+			b = appendTimestamp(b, timing.at)
 		}
 	}
 	return b
