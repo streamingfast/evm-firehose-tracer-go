@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"math/big"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -272,4 +273,19 @@ func unmarshalEthBlock(tb testing.TB, data []byte) *pbeth.Block {
 	block := &pbeth.Block{}
 	require.NoError(tb, proto.Unmarshal(data, block))
 	return block
+}
+
+func TestRender4_FitsBlockBeforeEncoding(t *testing.T) {
+	block := newLimitTestBlock(4, slices.Repeat([][2]int{{1024, 1024}}, 8))
+	maxLen := block.SizeVT() / 2
+	buffers := &blockLineBuffers{protocol: Protocol4_0, maxEncodedLen: maxLen}
+
+	line, err := buffers.render(&blockOutput{block: block})
+	require.NoError(t, err)
+
+	_, envelope := decodeBlockLine4(t, string(line))
+	chain := &pbeth.Block{}
+	require.NoError(t, proto.Unmarshal(envelope.Payload.Value, chain))
+	assert.LessOrEqual(t, len(envelope.Payload.Value), maxLen)
+	assert.True(t, proto.Equal(block, chain), "the encoded block is the truncated one")
 }
