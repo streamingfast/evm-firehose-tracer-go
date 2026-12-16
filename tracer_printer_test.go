@@ -137,7 +137,7 @@ func TestComputeLibNum(t *testing.T) {
 	}
 }
 
-func TestComputePrintedFlashBlockIndex(t *testing.T) {
+func TestPrintedFlashBlockIndex(t *testing.T) {
 	tests := []struct {
 		name     string
 		idx      *uint64
@@ -184,8 +184,8 @@ func TestComputePrintedFlashBlockIndex(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := computePrintedFlashBlockIndex(tt.idx, tt.isFinal)
-			assert.Equal(t, tt.expected, got)
+			out := &blockOutput{partialIndex: partialIndexOf(tt.idx), lastPartial: tt.idx != nil && tt.isFinal}
+			assert.Equal(t, tt.expected, out.printedFlashBlockIndex())
 		})
 	}
 }
@@ -201,7 +201,7 @@ func referenceBlockLine(t *testing.T, out *blockOutput) string {
 
 	return fmt.Sprintf("FIRE BLOCK %d %d %s %d %s %d %d %s\n",
 		block.Number,
-		out.printedFlashBlockIndex,
+		out.printedFlashBlockIndex(),
 		block.ID(),
 		block.Number-1,
 		block.PreviousID(),
@@ -226,7 +226,7 @@ func TestWriteBlockMatchesReferenceEncoding(t *testing.T) {
 
 		for _, out := range []*blockOutput{
 			{block: block, libNum: block.Number - 10},
-			{block: block, libNum: block.Number, printedFlashBlockIndex: 1003},
+			{block: block, libNum: block.Number, partialIndex: 3, lastPartial: true},
 		} {
 			buffer.Reset()
 			tracer.writeBlock(out)

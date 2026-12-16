@@ -519,13 +519,12 @@ func (t *Tracer) OnBlockEnd(err error) {
 
 		// Capture per-block output context BEFORE resetBlock clears flash state.
 		out := &blockOutput{
-			block:                  t.block,
-			libNum:                 computeLibNum(t.block.Number, t.blockFinality),
-			printedFlashBlockIndex: computePrintedFlashBlockIndex(t.flashBlockIndex, t.flashBlockIsFinal),
-			partialIndex:           partialIndexOf(t.flashBlockIndex),
-			lastPartial:            t.flashBlockIndex != nil && t.flashBlockIsFinal,
-			startedAt:              t.blockStartedAt,
-			firstSeenAt:            t.blockFirstSeenAt,
+			block:        t.block,
+			libNum:       computeLibNum(t.block.Number, t.blockFinality),
+			partialIndex: partialIndexOf(t.flashBlockIndex),
+			lastPartial:  t.flashBlockIndex != nil && t.flashBlockIsFinal,
+			startedAt:    t.blockStartedAt,
+			firstSeenAt:  t.blockFirstSeenAt,
 		}
 
 		// Flush block to firehose

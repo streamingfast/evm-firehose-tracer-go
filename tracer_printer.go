@@ -27,15 +27,9 @@ type blockOutput struct {
 	// libNum is the last irreversible block number to advertise for this block.
 	libNum uint64
 
-	// printedFlashBlockIndex is the value emitted in the flash-block-index slot of
-	// the FIRE BLOCK line. It is 0 for non-flash blocks, equals the flash block
-	// index for partials, and equals `Idx + 1000` for the final flash block
-	// iteration (so partial indices 1..9 emit as 1..9 and the final 10th partial
-	// emits as 1010), matching the Optimism Geth firehose tracer behavior.
-	printedFlashBlockIndex uint64
-
-	// partialIndex and lastPartial are the protocol 4.0 equivalent of printedFlashBlockIndex:
-	// the flash block index (0 for non-flash blocks) and whether this is the final iteration.
+	// partialIndex is the flash block index, 0 for non-flash blocks, and lastPartial tells that
+	// this is the final flash block iteration for the block. Protocol 4.0 sends them as is,
+	// protocol 3.1 folds them in one value, see printedFlashBlockIndex.
 	partialIndex uint64
 	lastPartial  bool
 
@@ -146,7 +140,7 @@ func (b *blockLineBuffers) render(out *blockOutput) ([]byte, error) {
 	line = append(line, "FIRE BLOCK "...)
 	line = strconv.AppendUint(line, block.Number, 10)
 	line = append(line, ' ')
-	line = strconv.AppendUint(line, out.printedFlashBlockIndex, 10)
+	line = strconv.AppendUint(line, out.printedFlashBlockIndex(), 10)
 	line = append(line, ' ')
 	line = hex.AppendEncode(line, block.Hash)
 	line = append(line, ' ')
@@ -198,17 +192,16 @@ func computeLibNum(blockNumber uint64, finality *FinalityStatus) uint64 {
 	return libNum
 }
 
-// computePrintedFlashBlockIndex returns the value to emit in the flash-block-index
-// slot of the FIRE BLOCK line. See blockOutput.printedFlashBlockIndex for details.
-func computePrintedFlashBlockIndex(flashBlockIndex *uint64, isFinal bool) uint64 {
-	if flashBlockIndex == nil {
-		return 0
+// printedFlashBlockIndex returns the value to emit in the flash-block-index slot of the
+// protocol 3.1 FIRE BLOCK line. It is 0 for non-flash blocks, equals the flash block index for
+// partials, and equals `Idx + 1000` for the final flash block iteration (so partial indices
+// 1..9 emit as 1..9 and the final 10th partial emits as 1010), matching the Optimism Geth
+// firehose tracer behavior.
+func (o *blockOutput) printedFlashBlockIndex() uint64 {
+	if o.lastPartial {
+		return o.partialIndex + 1000
 	}
-	idx := *flashBlockIndex
-	if isFinal {
-		idx += 1000
-	}
-	return idx
+	return o.partialIndex
 }
 
 // blockTypeURL is the type URL of the chain block carried in the payload of the envelope.

@@ -140,7 +140,9 @@ func TestRender4Partials(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			buffer.Reset()
-			tracer.writeBlock(&blockOutput{block: block, libNum: 5, partialIndex: tt.partialIndex, lastPartial: tt.lastPartial, printedFlashBlockIndex: tt.printed})
+			out := &blockOutput{block: block, libNum: 5, partialIndex: tt.partialIndex, lastPartial: tt.lastPartial}
+			require.Equal(t, tt.printed, out.printedFlashBlockIndex())
+			tracer.writeBlock(out)
 			_, got := decodeBlockLine4(t, buffer.String())
 			assert.Equal(t, int32(tt.partialIndex), got.PartialIndex)
 			assert.Equal(t, tt.lastPartial, got.LastPartial)
@@ -211,7 +213,7 @@ func TestProtocol31Unchanged(t *testing.T) {
 		assert.Equal(t, "FIRE INIT 3.1 firehose-evm-tracer/geth 1.0.0\n", buffer.String())
 		buffer.Reset()
 
-		out := &blockOutput{block: newTracedTestBlock(3), libNum: 7, printedFlashBlockIndex: 1002, partialIndex: 2, lastPartial: true, startedAt: time.Now()}
+		out := &blockOutput{block: newTracedTestBlock(3), libNum: 7, partialIndex: 2, lastPartial: true, startedAt: time.Now()}
 		for _, trx := range out.block.TransactionTraces {
 			for _, call := range trx.Calls {
 				call.KeccakPreimages = nil
