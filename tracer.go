@@ -22,7 +22,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const ProtocolVersion = "3.1"
+const ProtocolVersion = Protocol3_1
+
+// Supported values of Config.Protocol.
+const (
+	Protocol3_1 = "3.1"
+	Protocol4_0 = "4.0"
+)
 
 // VM error messages that indicate reverted state
 // These match the error strings from go-ethereum/core/vm/errors.go
@@ -65,6 +71,8 @@ type Tracer struct {
 	blockReorderOrdinalSnapshot uint64
 	blockReorderOrdinalOnce     sync.Once
 	blockIsGenesis              bool
+	blockStartedAt              time.Time // Wall clock of OnBlockStart, protocol 4.0 timings
+	blockFirstSeenAt            time.Time // BlockEvent.FirstSeenAt, protocol 4.0 timings
 
 	// Transaction state
 	transaction            *pbeth.TransactionTrace
@@ -147,7 +155,15 @@ func NewTracer(config *Config) *Tracer {
 		config.OutputWriter = os.Stdout
 	}
 
+	switch config.protocolOrDefault() {
+	case Protocol3_1, Protocol4_0:
+	default:
+		panic(fmt.Errorf("unsupported Firehose protocol %q, expected %q or %q", config.Protocol, Protocol3_1, Protocol4_0))
+	}
+
 	tracer := &Tracer{
+		blockLine: blockLineBuffers{protocol: config.protocolOrDefault()},
+
 		// Global state
 		outputWriter:              config.OutputWriter,
 		initSent:                  new(atomic.Bool),
@@ -199,6 +215,8 @@ func (t *Tracer) resetBlock() {
 	t.blockReorderOrdinalSnapshot = 0
 	t.blockReorderOrdinalOnce = sync.Once{}
 	t.blockIsGenesis = false
+	t.blockStartedAt = time.Time{}
+	t.blockFirstSeenAt = time.Time{}
 	t.interruptedTransaction = nil
 	// Set to nil to signal "not currently in a flash block" for the next block.
 	// The pointer itself may have been non-nil during the block just ended;
@@ -234,7 +252,15 @@ func (t *Tracer) resetTransaction() {
 // (e.g. setting a chain-specific flag based on chain ID).
 func (t *Tracer) OnBlockchainInit(nodeName string, nodeVersion string, chainConfig *ChainConfig, configFunc func(*Config)) {
 	if wasNeverSent := t.initSent.CompareAndSwap(false, true); wasNeverSent {
-		t.printToFirehose("FIRE INIT", ProtocolVersion, "firehose-evm-tracer/"+nodeName, nodeVersion)
+		if t.config.protocolOrDefault() == Protocol4_0 {
+			line, err := protocolInitLine(nodeName, nodeVersion)
+			if err != nil {
+				panic(fmt.Errorf("invalid protocol 4.0 init: %w", err))
+			}
+			t.flushToFirehose(line)
+		} else {
+			t.printToFirehose("FIRE INIT", ProtocolVersion, "firehose-evm-tracer/"+nodeName, nodeVersion)
+		}
 	} else {
 		panic("OnBlockchainInit was called more than once")
 	}
@@ -379,6 +405,9 @@ func (t *Tracer) OnBlockStart(event BlockEvent) {
 	}
 	firehoseInfo("block start (number=%d hash=%x flash_block=%t has_snapshot=%t)", block.Number, block.Hash, t.IsFlashBlock(), t.snapshotForNextFlashBlock != nil)
 
+	t.blockStartedAt = time.Now()
+	t.blockFirstSeenAt = event.FirstSeenAt
+
 	// Create protobuf block
 	t.block = &pbeth.Block{
 		Hash:   block.Hash[:],
@@ -490,9 +519,12 @@ func (t *Tracer) OnBlockEnd(err error) {
 
 		// Capture per-block output context BEFORE resetBlock clears flash state.
 		out := &blockOutput{
-			block:                  t.block,
-			libNum:                 computeLibNum(t.block.Number, t.blockFinality),
-			printedFlashBlockIndex: computePrintedFlashBlockIndex(t.flashBlockIndex, t.flashBlockIsFinal),
+			block:        t.block,
+			libNum:       computeLibNum(t.block.Number, t.blockFinality),
+			partialIndex: partialIndexOf(t.flashBlockIndex),
+			lastPartial:  t.flashBlockIndex != nil && t.flashBlockIsFinal,
+			startedAt:    t.blockStartedAt,
+			firstSeenAt:  t.blockFirstSeenAt,
 		}
 
 		// Flush block to firehose

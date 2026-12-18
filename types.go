@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"time"
 
 	pbeth "github.com/streamingfast/firehose-ethereum/types/pb/sf/ethereum/type/v2"
 )
@@ -21,6 +22,11 @@ type BlockEvent struct {
 	// Flash blocks are partial blocks emitted incrementally (used by Optimism/Katana).
 	// Each iteration has a monotonically increasing Idx within the same block number.
 	FlashBlock *FlashBlockData
+
+	// FirstSeenAt is the earliest moment the node had this block, before it is executed (network
+	// or engine API arrival, first flash block), not when the execution queue picks it up. Sent
+	// as first_seen_at by Firehose protocol 4.0. Zero means unknown, OnBlockStart time is used.
+	FirstSeenAt time.Time
 
 	// Rules, when set, are the fork rules of this block, used instead of computing them from
 	// ChainConfig. For chains whose fork activation depends on data outside the ChainConfig
